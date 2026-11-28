@@ -23,6 +23,7 @@ export interface EduAiTranscriptEntry {
   readonly role: 'operator' | 'eduai'
   readonly text: string
   readonly pending?: boolean
+  readonly downloads?: readonly { name: string; url: string }[]
 }
 
 const EMPTY_TRANSCRIPT: readonly EduAiTranscriptEntry[] = Object.freeze([])
@@ -33,11 +34,14 @@ export class EduAiOperatorRoute {
   private static readonly transcript = new Map<SessionId, readonly EduAiTranscriptEntry[]>()
   private static readonly listeners = new Map<SessionId, Set<() => void>>()
   private static readonly processingSessions = new Set<SessionId>()
+  private static readonly routes = new Map<SessionId, EduAiOperatorRoute>()
   private readonly inFlight = new Map<string, Promise<SubmitOutcome>>()
   private active: Promise<SubmitOutcome> | undefined
   private initialization: Promise<void> | undefined
   private refreshTimer: ReturnType<typeof setTimeout> | undefined
   private requestIdentity: { text: string; id: string } | undefined
+  private artifactRefreshes = 0
+  private acceptedRunPending = false
 
   private constructor(
     private readonly taskId: number,
@@ -52,7 +56,9 @@ export class EduAiOperatorRoute {
     Reflect.deleteProperty(globalThis, EDUAI_OPERATOR_ROUTE_KEY)
     EduAiOperatorRoute.ownedSessionId = captured.sessionId
     EduAiOperatorRoute.transcript.delete(captured.sessionId)
-    return new EduAiOperatorRoute(captured.taskId, captured.sessionId, captured.capability, sendFetch)
+    const route = new EduAiOperatorRoute(captured.taskId, captured.sessionId, captured.capability, sendFetch)
+    EduAiOperatorRoute.routes.set(captured.sessionId, route)
+    return route
   }
 
   initialize(): Promise<void> {
@@ -89,6 +95,7 @@ export class EduAiOperatorRoute {
     if (this.active !== undefined || EduAiOperatorRoute.processingSessions.has(this.sessionId)) {
       return Promise.resolve({ kind: 'error', text: 'EduAI is still processing the previous request.' })
     }
+    this.acceptedRunPending = false
     EduAiOperatorRoute.append(this.sessionId, { role: 'operator', text })
     EduAiOperatorRoute.append(this.sessionId, { role: 'eduai', text: 'Processing…', pending: true })
     const pending = this.sendOnce(text, signal)
@@ -105,11 +112,26 @@ export class EduAiOperatorRoute {
       this.inFlight.delete(text)
       if (this.active === pending) {
         this.active = undefined
-        EduAiOperatorRoute.processingSessions.delete(this.sessionId)
+        if (!this.acceptedRunPending) EduAiOperatorRoute.processingSessions.delete(this.sessionId)
       }
-      EduAiOperatorRoute.replacePending(this.sessionId, outcome.text ?? 'EduAI operator message could not be delivered.')
+      EduAiOperatorRoute.replacePending(this.sessionId, outcome.text ?? 'EduAI operator message could not be delivered.', this.acceptedRunPending)
     })
     return pending
+  }
+
+  static async cancel(sessionId: SessionId, runId: string): Promise<void> {
+    const route = EduAiOperatorRoute.routes.get(sessionId)
+    if (!route || !EduAiOperatorRoute.ownsSession(sessionId)) return
+    try {
+      const response = await route.sendFetch('/api/eduai/operator-cancel', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ taskId: route.taskId, runId }),
+      })
+      if (!response.ok) throw new Error('Cancellation was not accepted. Refresh the task state.')
+      await route.hydrate()
+    } catch {
+      EduAiOperatorRoute.append(sessionId, { role: 'eduai', text: 'Cancellation could not be confirmed. Refresh the task state.' })
+    }
   }
 
   private async sendOnce(text: string, signal: AbortSignal): Promise<SubmitOutcome> {
@@ -119,7 +141,7 @@ export class EduAiOperatorRoute {
       if (this.requestIdentity?.text !== text) this.requestIdentity = { text, id: randomUUID() }
       const response = await this.sendFetch('/api/eduai/operator-message', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'X-EduAI-Response-Mode': 'accepted' },
         body: JSON.stringify({ taskId: this.taskId, message: text, requestId: this.requestIdentity.id }),
         signal,
       })
@@ -130,8 +152,19 @@ export class EduAiOperatorRoute {
         return { kind: 'error', text: 'EduAI operator run status was unavailable.' }
       }
       const summary = typeof payload.run.result?.summary === 'string' ? payload.run.result.summary : undefined
-      const detail = summary ?? (typeof payload.run.error === 'string' ? payload.run.error : 'No result was returned.')
+      this.acceptedRunPending = payload.run.status === 'queued' || payload.run.status === 'running'
+      if (this.acceptedRunPending && typeof payload.run.runId === 'string') {
+        const runId = payload.run.runId
+        const entries = EduAiOperatorRoute.entries(this.sessionId)
+        EduAiOperatorRoute.transcript.set(this.sessionId, entries.map(
+          (entry, index) => index >= entries.length - 2 ? { ...entry, runId } : entry,
+        ))
+      }
+      const fallback = this.acceptedRunPending ? 'Execution accepted. Processing…' : 'No result was returned.'
+      const detail = summary ?? (typeof payload.run.error === 'string' ? payload.run.error : fallback)
       this.requestIdentity = undefined
+      this.artifactRefreshes = 0
+      this.scheduleRefresh()
       return { kind: 'success', text: `EduAI\n${detail}\nStatus: ${payload.run.status}` }
     } catch {
       this.scheduleRefresh()
@@ -150,7 +183,10 @@ export class EduAiOperatorRoute {
       const payload = await response.json() as { task_id?: unknown; harness_session_id?: unknown; entries?: unknown }
       if (payload.task_id !== `${this.taskId}` || payload.harness_session_id !== this.sessionId || !Array.isArray(payload.entries)) return
       const hydrated = payload.entries.flatMap(entry => EduAiOperatorRoute.toHydratedEntries(entry))
-      const existing = EduAiOperatorRoute.entries(this.sessionId)
+      const hydratedRuns = new Set(hydrated.map(entry => entry.runId))
+      const existing = EduAiOperatorRoute.entries(this.sessionId).filter(
+        entry => entry.id !== undefined || !entry.runId || !hydratedRuns.has(entry.runId),
+      )
       const updated = new Map(hydrated.map(entry => [entry.id, entry]))
       const known = new Set(existing.map(entry => entry.id))
       const merged = [...existing.map(entry => updated.get(entry.id) ?? entry), ...hydrated.filter(entry => !known.has(entry.id))]
@@ -162,6 +198,23 @@ export class EduAiOperatorRoute {
         EduAiOperatorRoute.processingSessions.delete(this.sessionId)
       }
       EduAiOperatorRoute.publish(this.sessionId)
+      const artifacts = await this.sendFetch(`/api/eduai/operator-artifacts?taskId=${this.taskId}`, { method: 'GET' })
+      const files: unknown = artifacts.ok ? await artifacts.json() : undefined
+      if (Array.isArray(files)) {
+        const downloads = files.flatMap((file: unknown) => {
+          if (typeof file !== 'object' || file === null) return []
+          const item = file as Record<string, unknown>
+          if (!Number.isSafeInteger(item.id) || typeof item.originalFileName !== 'string') return []
+          return [{ name: `${item.originalFileName} · v${item.version ?? 1}`, url: `/api/eduai/operator-artifacts?taskId=${this.taskId}&fileId=${item.id}` }]
+        })
+        if (downloads.length) {
+          const previous = EduAiOperatorRoute.entries(this.sessionId).filter(entry => entry.id !== 'eduai-deliverables')
+          EduAiOperatorRoute.transcript.set(this.sessionId, [...previous, { id: 'eduai-deliverables', role: 'eduai', text: 'Deliverables', downloads }])
+          EduAiOperatorRoute.publish(this.sessionId)
+        } else if (hydrated.some(entry => entry.text.includes('Status: completed')) && this.artifactRefreshes++ < 20) {
+          this.scheduleRefresh()
+        }
+      }
     } catch {
       // Authentication and transport failures remain fail-closed for sending;
       // an unavailable history projection must not change that behavior.
@@ -221,15 +274,21 @@ export class EduAiOperatorRoute {
         ? 'Processing…' : 'No result was returned.'
     return [
       { id: entry.turn_id, runId: entry.run_id, role: 'operator', text: entry.message },
-      { id: `${entry.turn_id}:result`, runId: entry.run_id, role: 'eduai', text: `EduAI\n${detail}\nStatus: ${entry.status}`, pending: entry.status === 'queued' || entry.status === 'running' },
+      { id: `${entry.turn_id}:result`, runId: entry.run_id, role: 'eduai', text: `EduAI\n${detail}\nStatus: ${entry.status}${typeof entry.stage === 'string' && entry.stage !== 'done' ? ` · ${entry.stage}` : ''}`, pending: entry.status === 'queued' || entry.status === 'running' },
     ]
   }
 
-  private static replacePending(sessionId: SessionId, text: string): void {
+  private static replacePending(sessionId: SessionId, text: string, pending = false): void {
     const entries = EduAiOperatorRoute.entries(sessionId)
     const index = entries.findLastIndex(entry => entry.role === 'eduai' && entry.pending === true)
     if (index < 0) return
-    EduAiOperatorRoute.transcript.set(sessionId, entries.map((entry, entryIndex) => entryIndex === index ? { role: 'eduai', text } : entry))
+    EduAiOperatorRoute.transcript.set(sessionId, entries.map((entry, entryIndex) => {
+      if (entryIndex !== index) return entry
+      const updated = { ...entry, text }
+      if (pending) updated.pending = true
+      else delete updated.pending
+      return updated
+    }))
     EduAiOperatorRoute.publish(sessionId)
   }
 

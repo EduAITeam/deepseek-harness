@@ -33,6 +33,39 @@ async function submitOperatorResponse(response: Response) {
 }
 
 describe('EduAI operator browser route', () => {
+  it('accepts asynchronous work once and restores its final authorized downloads', async () => {
+    vi.useFakeTimers()
+    try {
+      let complete = false
+      let posts = 0
+      const fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const path = requestPath(input)
+        if (path === '/api/eduai/operator-session') return Response.json({ established: true })
+        if (path === '/api/eduai/operator-message') {
+          posts++
+          return Response.json({ run: { runId: 'async-run', status: 'queued' } }, { status: 202 })
+        }
+        if (path.includes('operator-artifacts')) return Response.json(complete ? [{ id: 17, originalFileName: 'task_42.zip', version: 2 }] : [])
+        return Response.json({ task_id: '42', harness_session_id: 'hss_async', entries: [{
+          turn_id: 'turn-async', run_id: 'async-run', message: 'Make a project', status: complete ? 'completed' : 'running', summary: complete ? 'Ready' : null,
+        }] })
+      })
+      captureEduAiOperatorRoute(
+        { pathname: '/', search: '?sessionId=hss_async&eduaiTaskId=42', hash: '#eduaiCapability=capability' } as Location,
+        { state: null, replaceState: vi.fn() } as unknown as History,
+      )
+      const route = EduAiOperatorRoute.fromLocation(fetch)!
+      await route.send('Make a project', new AbortController().signal)
+      expect(EduAiOperatorRoute.isProcessing('hss_async' as EduAiSessionId)).toBe(true)
+      await vi.advanceTimersByTimeAsync(1500)
+      complete = true
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(posts).toBe(1)
+      expect(EduAiOperatorRoute.isProcessing('hss_async' as EduAiSessionId)).toBe(false)
+      expect(EduAiOperatorRoute.entries('hss_async' as EduAiSessionId)).toHaveLength(3)
+      expect(EduAiOperatorRoute.entries('hss_async' as EduAiSessionId).at(-1)?.downloads?.[0]?.url).toBe('/api/eduai/operator-artifacts?taskId=42&fileId=17')
+    } finally { vi.useRealTimers() }
+  })
   it('refreshes a restored running turn and replaces its pending result', async () => {
     vi.useFakeTimers()
     try {
