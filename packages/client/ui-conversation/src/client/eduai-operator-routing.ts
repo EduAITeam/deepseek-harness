@@ -1,4 +1,5 @@
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { SubmitOutcome } from './contract/input.ts'
 
 const EDUAI_OPERATOR_ROUTE_KEY = Symbol.for('eduai.operator-route')
@@ -35,6 +36,8 @@ export class EduAiOperatorRoute {
   private readonly inFlight = new Map<string, Promise<SubmitOutcome>>()
   private active: Promise<SubmitOutcome> | undefined
   private initialization: Promise<void> | undefined
+  private refreshTimer: ReturnType<typeof setTimeout> | undefined
+  private requestIdentity: { text: string; id: string } | undefined
 
   private constructor(
     private readonly taskId: number,
@@ -83,7 +86,7 @@ export class EduAiOperatorRoute {
   send(text: string, signal: AbortSignal): Promise<SubmitOutcome> {
     const existing = this.inFlight.get(text)
     if (existing !== undefined) return existing
-    if (this.active !== undefined) {
+    if (this.active !== undefined || EduAiOperatorRoute.processingSessions.has(this.sessionId)) {
       return Promise.resolve({ kind: 'error', text: 'EduAI is still processing the previous request.' })
     }
     EduAiOperatorRoute.append(this.sessionId, { role: 'operator', text })
@@ -113,10 +116,11 @@ export class EduAiOperatorRoute {
     try {
       if (this.initialization !== undefined) await this.initialization
       if (!(await this.establishSession(signal))) return { kind: 'error', text: 'EduAI operator capability is unavailable. Reopen this task from EduAI.' }
+      if (this.requestIdentity?.text !== text) this.requestIdentity = { text, id: randomUUID() }
       const response = await this.sendFetch('/api/eduai/operator-message', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ taskId: this.taskId, message: text }),
+        body: JSON.stringify({ taskId: this.taskId, message: text, requestId: this.requestIdentity.id }),
         signal,
       })
       if (response.status === 409) return { kind: 'error', text: await EduAiOperatorRoute.conflictText(response) }
@@ -127,8 +131,10 @@ export class EduAiOperatorRoute {
       }
       const summary = typeof payload.run.result?.summary === 'string' ? payload.run.result.summary : undefined
       const detail = summary ?? (typeof payload.run.error === 'string' ? payload.run.error : 'No result was returned.')
+      this.requestIdentity = undefined
       return { kind: 'success', text: `EduAI\n${detail}\nStatus: ${payload.run.status}` }
     } catch {
+      this.scheduleRefresh()
       return { kind: 'error', text: 'EduAI operator message could not be delivered.' }
     }
   }
@@ -144,16 +150,30 @@ export class EduAiOperatorRoute {
       const payload = await response.json() as { task_id?: unknown; harness_session_id?: unknown; entries?: unknown }
       if (payload.task_id !== `${this.taskId}` || payload.harness_session_id !== this.sessionId || !Array.isArray(payload.entries)) return
       const hydrated = payload.entries.flatMap(entry => EduAiOperatorRoute.toHydratedEntries(entry))
-      if (hydrated.length === 0) return
       const existing = EduAiOperatorRoute.entries(this.sessionId)
-      const known = new Set(existing.map(entry => entry.id).filter((id): id is string => id !== undefined))
-      const merged = [...existing, ...hydrated.filter(entry => entry.id === undefined || !known.has(entry.id))]
+      const updated = new Map(hydrated.map(entry => [entry.id, entry]))
+      const known = new Set(existing.map(entry => entry.id))
+      const merged = [...existing.map(entry => updated.get(entry.id) ?? entry), ...hydrated.filter(entry => !known.has(entry.id))]
       EduAiOperatorRoute.transcript.set(this.sessionId, merged)
+      if (hydrated.some(entry => entry.pending)) {
+        EduAiOperatorRoute.processingSessions.add(this.sessionId)
+        this.scheduleRefresh()
+      } else if (this.active === undefined) {
+        EduAiOperatorRoute.processingSessions.delete(this.sessionId)
+      }
       EduAiOperatorRoute.publish(this.sessionId)
     } catch {
       // Authentication and transport failures remain fail-closed for sending;
       // an unavailable history projection must not change that behavior.
     }
+  }
+
+  private scheduleRefresh(): void {
+    if (this.refreshTimer !== undefined) return
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined
+      if (EduAiOperatorRoute.ownedSessionId === this.sessionId) void this.hydrate()
+    }, 1500)
   }
 
   private async establishSession(signal: AbortSignal): Promise<boolean> {

@@ -33,6 +33,29 @@ async function submitOperatorResponse(response: Response) {
 }
 
 describe('EduAI operator browser route', () => {
+  it('refreshes a restored running turn and replaces its pending result', async () => {
+    vi.useFakeTimers()
+    try {
+      let completed = false
+      const fetch = vi.fn(async () => Response.json({
+        task_id: '42', harness_session_id: 'hss_recovery', entries: [{
+          turn_id: 'turn-recovery', run_id: 'run-recovery', message: 'Recover work',
+          status: completed ? 'completed' : 'running', summary: completed ? 'Recovered result' : null,
+        }],
+      }))
+      captureEduAiOperatorRoute(
+        { pathname: '/', search: '?sessionId=hss_recovery&eduaiTaskId=42', hash: '' } as Location,
+        { state: null, replaceState: vi.fn() } as unknown as History,
+      )
+      await EduAiOperatorRoute.fromLocation(fetch)!.initialize()
+      expect(EduAiOperatorRoute.isProcessing('hss_recovery' as EduAiSessionId)).toBe(true)
+      completed = true
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(EduAiOperatorRoute.entries('hss_recovery' as EduAiSessionId)).toHaveLength(2)
+      expect(EduAiOperatorRoute.entries('hss_recovery' as EduAiSessionId)[1]?.text).toContain('Recovered result')
+      expect(EduAiOperatorRoute.isProcessing('hss_recovery' as EduAiSessionId)).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
   it('hydrates persisted operator turns before the first textbox submission without duplicates', async () => {
     const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const path = requestPath(input)
@@ -259,7 +282,7 @@ describe('EduAI operator browser route', () => {
     const headers = new Headers(options.headers)
     expect(headers.has('X-EduAI-Operator-Capability')).toBe(false)
     expect(headers.has('authorization')).toBe(false)
-    expect(JSON.parse(options.body as string)).toEqual({ taskId: 42, message: 'Apply the corrected rubric.' })
+    expect(JSON.parse(options.body as string)).toEqual({ taskId: 42, message: 'Apply the corrected rubric.', requestId: expect.any(String) })
     expect(nativeSend).not.toHaveBeenCalled()
   })
 
