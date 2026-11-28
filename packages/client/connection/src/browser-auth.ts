@@ -231,7 +231,11 @@ export class BrowserAuth {
     return url.href
   }
 
-  /** Mint a fresh single-use process launch URL for an internal handoff. */
+  /**
+   * Mint a fresh single-use process launch URL for an internal handoff.
+   * @param baseUrl - Browser-facing host origin.
+   * @returns root URL carrying a fresh single-use launch token.
+   */
   mintAuthenticatedUrl(baseUrl: string): string {
     const token = encodeBase64Url(randomBytes(SECRET_BYTES))
     const now = Date.now()

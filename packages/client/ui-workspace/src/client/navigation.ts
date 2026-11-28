@@ -274,7 +274,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
 }
 
-/** Capture the EduAI fragment before navigation consumers can clean the URL. */
+/**
+ * Capture the EduAI fragment before navigation consumers can clean the URL.
+ * @param location - Browser location containing the task deep link.
+ * @param history - History used to remove the bootstrap fragment.
+ */
 export function captureEduAiOperatorRoute(
   location: Location | undefined = globalThis.location,
   history: History | undefined = globalThis.history,

@@ -4,8 +4,8 @@
  * materialization (the 'input' standard-kit entry IS the
  * creation trigger) and torn down by the scope disposer (instance-and-scope
  * share one lifecycle). The hub registers the scoped input-mutation
- * listeners on each Session context and owns the default-sink choreography. EduAI-marked
- * sessions route through their scoped operator bridge; all other real host sessions prompt normally.
+ * listeners on each Session context and owns the default-sink choreography.
+ * EduAI-marked sessions establish operator access before using native prompts.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {
@@ -175,8 +175,8 @@ export class InputHub implements SessionInputResolver {
   }
 
   /**
-   * Default sink: a marked EduAI session uses its capability bridge; every
-   * other real host session uses the native prompt path.
+   * Default sink: establish access for marked EduAI sessions, then submit
+   * text, files, and queue/steer mode through the native conversation path.
    */
   private sink(
     session: SessionFace,
@@ -189,15 +189,9 @@ export class InputHub implements SessionInputResolver {
     const eduAiRoute = this.eduAiRoute ?? EduAiOperatorRoute.fromLocation()
     if (eduAiRoute !== undefined) this.eduAiRoute = eduAiRoute
     if (eduAiRoute?.appliesTo(session.sessionId)) {
-      if (attachmentIds.length > 0) {
-        return Promise.resolve({ kind: 'error', text: 'EduAI operator messages do not support attachments.' })
-      }
-      return eduAiRoute.send(text, signal).then((outcome) => {
-        // The terminal result is rendered by the EduAI transcript.  Returning
-        // its text through the generic input machine would render the same
-        // successful result again as an informational composer notice.
-        return outcome.kind === 'success' ? { kind: 'success' } : outcome
-      })
+      return eduAiRoute.initialize().then(authorized => authorized
+        ? this.conversation().sendSession(session, text, attachmentIds, mode, signal)
+        : { kind: 'error', text: this.t('placeholder.unavailable') })
     }
     return this.conversation().sendSession(session, text, attachmentIds, mode, signal)
   }

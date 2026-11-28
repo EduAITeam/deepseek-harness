@@ -268,8 +268,8 @@ function editableOf(input: HTMLElement): boolean {
   return input.getAttribute('contenteditable') === 'true'
 }
 
-describe('EduAI transcript snapshots', () => {
-  it('keeps the composer mounted before and after the first transcript update', async () => {
+describe('EduAI native session bootstrap', () => {
+  it('keeps the native composer editable after operator access is established', async () => {
     const sessionId = 'hss_eduai_empty' as SessionId
     const fetch: typeof globalThis.fetch = async (input: RequestInfo | URL, _init?: RequestInit) => {
       const path = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -285,7 +285,7 @@ describe('EduAI transcript snapshots', () => {
     const { view } = bench({ sessionId })
 
     expect(view.container.querySelector('[data-composer-input]')).not.toBeNull()
-    await act(async () => { await route.send('Create the console app.', new AbortController().signal) })
+    await act(async () => { await route.initialize() })
     const input = view.container.querySelector<HTMLElement>('[data-composer-input]')
     expect(input).not.toBeNull()
     expect(editableOf(input!)).toBe(true)
