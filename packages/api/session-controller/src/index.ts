@@ -15,6 +15,7 @@ import {
   inspectApiSession,
   type ApiSessionAgentResult,
 } from './agent.ts'
+import { recordProgramContext } from './program-context.ts'
 import { SessionCommandController } from './commands.ts'
 import { SessionControlController } from './control.ts'
 import { SessionHistoryController } from './history.ts'
@@ -233,6 +234,23 @@ export class SessionController extends TypertRemoteService {
   @Remote('search')
   search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue> {
     return this.listState.search(request.query, signal)
+  }
+
+  /**
+   * Record a program's persisted task instructions/result on the native Session.
+   * Host-only: has no Remote endpoint. Flushes persistence before returning, without running a turn.
+   * Rejects missing Sessions/persistence, malformed records and conflicting source identities.
+   * @param request - exact Session and stable immutable program record.
+   * @returns whether this invocation appended a new context event.
+   */
+  async recordProgramContext(request: { sessionId: SessionId; entryId: string; text: string }): Promise<boolean> {
+    const found = await this.agents.resolveAgent(request.sessionId)
+    if ('error' in found) throw found.error
+    const persistence = this.ctx.get('sessionPersistence')
+    if (!persistence) throw new Error('program context requires Session persistence')
+    const appended = recordProgramContext(found.agent.session, request.entryId, request.text)
+    await persistence.flush()
+    return appended
   }
 
   /**

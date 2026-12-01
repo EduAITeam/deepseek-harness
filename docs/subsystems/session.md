@@ -729,6 +729,15 @@ inspect( sessionId: SessionId, signal?: AbortSignal, ): Promise<SessionInspectio
 @Remote('search') search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>
 
 /**
+ * Record a program's persisted task instructions/result on the native Session.
+ * Host-only: has no Remote endpoint. Flushes persistence before returning, without running a turn.
+ * Rejects missing Sessions/persistence, malformed records and conflicting source identities.
+ * @param request - exact Session and stable immutable program record.
+ * @returns whether this invocation appended a new context event.
+ */
+async recordProgramContext(request: { sessionId: SessionId; entryId: string; text: string }): Promise<boolean>
+
+/**
  * Create or idempotently adopt one ordinary Session.
  * @param request - requested identity, location, and Agent preset.
  * @returns the Session identity and resolved preset when configured.

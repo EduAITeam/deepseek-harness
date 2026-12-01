@@ -27,8 +27,10 @@ function textOf(message: Message): string | undefined {
 export interface SystemPromptCommit {
   /** Rendered prompt or empty content: an empty head records no prompt; empty tails are dormant. */
   message: SystemMessage
-  /** `append` for a new system node, otherwise a replacement of one surviving system node. */
+  /** `append` for a new system node, otherwise a replacement of an existing surface range. */
   intent: SurfaceIntent<'system/message'>
+  /** Pre-turn user context displaced when reserving the first system node. */
+  recalled?: { message: UserMessage; sourceSeq: SessionSeq }[]
 }
 
 /** The request-series facts one prompt decision is made under. */
@@ -82,7 +84,21 @@ export class SystemPromptProjection {
     const nodes = this.systemNodes()
     const head = nodes[0]
     if (head === undefined) {
-      return [{ message: createSystemMessage(rendered, SOURCE), intent: { surfaceOp: 'append' } }]
+      const seqs = [...this.session.surface.nodes]
+      const startSeq = seqs[0]
+      const endSeq = seqs.at(-1)
+      if (startSeq === undefined || endSeq === undefined) {
+        return [{ message: createSystemMessage(rendered, SOURCE), intent: { surfaceOp: 'append' } }]
+      }
+      // Host integrations may have recorded program context before the first turn.
+      // Ordinary replacement/provenance events retain those messages after the system head.
+      const recalled = seqs.map((sourceSeq) => {
+        const event = this.session.eventAt(sourceSeq)
+        if (event?.type !== 'user/message') throw new Error('initial system prompt requires user-only pre-turn context')
+        return { sourceSeq, message: createUserMessage({ content: event.data.content, source: event.data.source }) }
+      })
+      return [{ message: createSystemMessage(rendered, SOURCE),
+        intent: { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: seqs }, recalled }]
     }
     const latest = nodes.findLast(node => node.text !== '') ?? head
     if (!input.inHistory || input.startsSeries || rendered.length === 0) {
