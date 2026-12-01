@@ -1470,6 +1470,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'authorized bounded Session search results.',
       },
       {
+        signature: 'async recordProgramContext(request: { sessionId: SessionId; entryId: string; text: string }): Promise<boolean>',
+        description: 'Record a program\'s persisted task instructions/result on the native Session. Host-only: has no Remote endpoint. Flushes persistence before returning, without running a turn. Rejects missing Sessions/persistence, malformed records and conflicting source identities.',
+        parameters: [{ name: 'request', description: 'exact Session and stable immutable program record.' }],
+        returns: 'whether this invocation appended a new context event.',
+      },
+      {
         signature: '@Remote(\'create\') create(request: SessionCreateRequest): Promise<SessionCreateValue>',
         description: 'Create or idempotently adopt one ordinary Session.',
         parameters: [{ name: 'request', description: 'requested identity, location, and Agent preset.' }],

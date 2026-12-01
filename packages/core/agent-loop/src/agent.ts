@@ -367,8 +367,11 @@ export class ReactLoopAgent implements Agent {
           || this.requestSurfaceGeneration !== this.session.surface.replaceGeneration
           || this.toolsChanged(assembly.tools),
       })
-      for (const { message, intent } of commits) {
+      for (const { message, intent, recalled } of commits) {
         this.session.append('system/message', { turn, step, message }, intent)
+        for (const context of recalled ?? []) {
+          this.session.append('user/message', context.message, { surfaceOp: 'append', sourceEventSeqs: [context.sourceSeq] })
+        }
       }
       if (firstAttempt) {
         for (const message of decision.messages) {
