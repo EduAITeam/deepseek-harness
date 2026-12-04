@@ -163,6 +163,51 @@ export interface HostConnectionRpc {
 
 /** Host `ctx.connection` shape consumed by transport-independent adapters. */
 export interface HostConnectionHandle {
+  /**
+   * Add application authorization without replacing native authentication.
+   * @param policy - effect-owned authority and result projection policy.
+   * @returns disposer closing observers and leaving protected carriers fail closed.
+   */
+  registerBrowserPolicy(policy: ConnectionBrowserPolicy): () => Promise<void>
+  /**
+   * Check native authentication and application authority before accepting data.
+   * @param request - browser HTTP or upgrade headers.
+   * @param signal - carrier cancellation.
+   * @returns rejection status, or undefined when both checks pass.
+   */
+  browserRequestRejection(request: ConnectionTrustRequest, signal: AbortSignal): Promise<ConnectionRequestRejection>
+  /**
+   * Check current application authority for an authenticated request.
+   * @param request - browser HTTP or upgrade headers.
+   * @param signal - carrier cancellation.
+   * @returns completion, or rejection when authority is unavailable.
+   */
+  validateBrowserRequest(request: ConnectionTrustRequest, signal: AbortSignal): Promise<void>
+  /**
+   * Check one decoded invocation against current application authority.
+   * @param request - authenticated browser headers.
+   * @param endpoint - channel-relative invocation name.
+   * @param payload - decoded invocation arguments.
+   * @param signal - invocation cancellation.
+   * @returns completion, or rejection when the invocation is forbidden.
+   */
+  authorizeBrowserRpc(request: ConnectionTrustRequest, endpoint: string, payload: unknown, signal: AbortSignal): Promise<void>
+  /**
+   * Filter one result before it crosses the browser connection.
+   * @param request - authenticated browser headers.
+   * @param endpoint - invocation or stream name.
+   * @param value - result or stream frame.
+   * @param signal - observation cancellation.
+   * @returns projected result; undefined drops a stream frame.
+   */
+  projectBrowserValue(request: ConnectionTrustRequest, endpoint: string, value: unknown, signal: AbortSignal): Promise<unknown>
+  /**
+   * Observe current authority until the carrier ends.
+   * @param request - authenticated browser headers.
+   * @param signal - carrier cancellation.
+   * @returns completion after cancellation; rejection closes the carrier.
+   */
+  watchBrowserRequest(request: ConnectionTrustRequest, signal: AbortSignal): Promise<void>
   /** Generic RPC channel registry. */
   readonly rpc: HostConnectionRpc
   /** Exact Fetch routes for streaming or browser-native responses. */
@@ -198,8 +243,49 @@ export interface HostConnectionHandle {
    */
   authenticatedUrl(baseUrl: string): string
 
-  /** Mint a fresh single-use process token URL for an internal trusted handoff. */
-  mintAuthenticatedUrl(baseUrl: string): string
+  /**
+   * Mint a single-use native token URL for a trusted handoff.
+   * @param baseUrl - canonical browser origin.
+   * @param credential - opaque application credential carried inside the signed cookie.
+   * @returns root URL for one native cookie exchange.
+   */
+  mintAuthenticatedUrl(baseUrl: string, credential?: string): string
+}
+
+/** Host application policy receiving an opaque credential from a signed native cookie. */
+export interface ConnectionBrowserPolicy {
+  /**
+   * Validate current authority before dispatch or result delivery.
+   * @param credential - opaque value from a verified native cookie.
+   * @param signal - carrier cancellation.
+   * @returns completion, or rejection denying access.
+   */
+  validate(credential: string | undefined, signal: AbortSignal): Promise<void>
+  /**
+   * Authorize a decoded invocation.
+   * @param credential - verified cookie's application credential.
+   * @param endpoint - invocation name.
+   * @param payload - decoded arguments.
+   * @param signal - invocation cancellation.
+   * @returns completion, or rejection denying dispatch.
+   */
+  authorize(credential: string | undefined, endpoint: string, payload: unknown, signal: AbortSignal): Promise<void>
+  /**
+   * Project a result within current authority.
+   * @param credential - verified cookie's application credential.
+   * @param endpoint - invocation or stream name.
+   * @param value - result or frame before delivery.
+   * @param signal - observation cancellation.
+   * @returns projected value; undefined drops a stream frame.
+   */
+  project(credential: string | undefined, endpoint: string, value: unknown, signal: AbortSignal): Promise<unknown>
+  /**
+   * Observe revocation while a connection is idle.
+   * @param credential - verified cookie's application credential.
+   * @param signal - observation cancellation; implementations must settle after abort.
+   * @returns completion after cancellation, or rejection on lost authority.
+   */
+  watch(credential: string | undefined, signal: AbortSignal): Promise<void>
 }
 
 /** Transport-independent Fetch handler used by HTTP and worker carriers. */

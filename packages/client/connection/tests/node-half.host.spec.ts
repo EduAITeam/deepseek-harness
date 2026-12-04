@@ -105,8 +105,8 @@ async function mounted(config?: ConnectionConfig): Promise<{
 }
 
 /** Exchange a service's process token for one authority-bound Cookie header. */
-function browserCookie(connection: HostConnectionHandle, authority: string): string {
-  const url = new URL(connection.authenticatedUrl(`http://${authority}`))
+function browserCookie(connection: HostConnectionHandle, authority: string, credential?: string): string {
+  const url = new URL(credential === undefined ? connection.authenticatedUrl(`http://${authority}`) : connection.mintAuthenticatedUrl(`http://${authority}`, credential))
   const exchanged = fakeResponse()
   connection.authorizeIndex(
     fakeRequest({ host: authority }, `${url.pathname}${url.search}`),
@@ -118,6 +118,130 @@ function browserCookie(connection: HostConnectionHandle, authority: string): str
 }
 
 describe('connection node half', () => {
+  it('disposes application watches to quiescence and keeps removed policies fail closed', async () => {
+    const { connection, dispose } = await mounted()
+    const authority = '127.0.0.1:3080'
+    const request = { headers: { host: authority, cookie: browserCookie(connection, authority, 'grant') } }
+    const signal = new AbortController().signal
+    let started!: () => void
+    const ready = new Promise<void>((resolve) => { started = resolve })
+    let watchSignal: AbortSignal | undefined
+    const policy = {
+      async validate() {}, async authorize() {}, async project(_c: string | undefined, _e: string, value: unknown) { return value },
+      async watch(_credential: string | undefined, lifetime: AbortSignal) {
+        watchSignal = lifetime
+        started()
+        await new Promise<void>((resolve) => { lifetime.addEventListener('abort', () => { resolve() }, { once: true }) })
+      },
+    }
+    try {
+      const remove = connection.registerBrowserPolicy(policy)
+      expect(() => connection.registerBrowserPolicy(policy)).toThrow('already registered')
+      const pending = connection.watchBrowserRequest(request, signal)
+      const rejection = expect(pending).rejects.toThrow('policy removed')
+      await ready
+      await remove()
+      await rejection
+      expect(watchSignal?.aborted).toBe(true)
+      expect(await connection.browserRequestRejection(request, signal)).toBe(403)
+      const removeAgain = connection.registerBrowserPolicy({ ...policy, async watch() {} })
+      await connection.watchBrowserRequest(request, signal)
+      await expect(connection.watchBrowserRequest(request, AbortSignal.abort(new Error('already aborted')))).rejects.toThrow('already aborted')
+      await removeAgain()
+    } finally { await dispose() }
+  })
+
+  it('checks application authority before dispatch and again before publishing HTTP results', async () => {
+    const { connection, dispose } = await mounted()
+    const authority = '127.0.0.1:3080'
+    const headers = { host: authority, cookie: browserCookie(connection, authority, 'grant') }
+    const signal = new AbortController().signal
+    let active = true
+    let denyInvocation = false
+    let revokeDuringHandler = false
+    let calls = 0
+    const policy = {
+      async validate() { if (!active) throw new Error('revoked') },
+      async authorize() { if (!active || denyInvocation) throw new Error('denied') },
+      async project(_c: string | undefined, _e: string, value: unknown) { if (!active) throw new Error('revoked'); return value },
+      async watch() {},
+    }
+    try {
+      connection.registerBrowserPolicy(policy)
+      await expect(connection.authorizeBrowserRpc({ headers: { host: authority } }, 'test/read', {}, signal)).rejects.toThrow('authentication')
+      await expect(connection.projectBrowserValue({ headers: { host: authority } }, 'test/read', {}, signal)).rejects.toThrow('authentication')
+      connection.rpc.intercept('/api', () => true, async () => {
+        calls++
+        if (revokeDuringHandler) active = false
+        return { ok: true, value: { private: true } }
+      })
+      connection.fetch.register({ path: '/api/raw', methods: ['GET'], requestBody: 'buffered', fetch: async () => {
+        calls++
+        if (revokeDuringHandler) active = false
+        return Response.json({ private: true })
+      } })
+      connection.fetch.register({ path: '/api/broken-cancel', methods: ['GET'], requestBody: 'buffered', fetch: async () =>
+        new Response(new ReadableStream<Uint8Array>({ cancel() { throw new Error('source cancellation failed') } })) })
+      const shared = connection.createSharedFetchHandler('/api')
+      const rpc = () => shared.fetch(new Request(`http://${authority}/api/test/read`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ type: 'client-request', method: 'test/read', rpcId: 'rpc-policy', payload: {} }) }))
+      const raw = () => shared.fetch(new Request(`http://${authority}/api/raw`, { headers }))
+      expect((await rpc()).status).toBe(200)
+      expect(await (await raw()).json()).toEqual({ private: true })
+      expect(calls).toBe(2)
+      const cancelled = await raw()
+      await cancelled.body!.cancel()
+      const withheld = await raw()
+      active = false
+      await expect(withheld.text()).rejects.toThrow('revoked')
+      active = true
+      const brokenCancel = await shared.fetch(new Request(`http://${authority}/api/broken-cancel`, { headers }))
+      active = false
+      await expect(brokenCancel.text()).rejects.toThrow('revoked')
+      active = true
+      denyInvocation = true
+      expect((await rpc()).status).toBe(403)
+      expect((await raw()).status).toBe(403)
+      expect(calls).toBe(4)
+      denyInvocation = false
+      revokeDuringHandler = true
+      expect((await rpc()).status).toBe(403)
+      active = true
+      expect((await raw()).status).toBe(403)
+    } finally { await dispose() }
+  })
+  it('keeps native authentication mandatory and rejects revoked application authority on an existing cookie', async () => {
+    const { connection, dispose } = await mounted()
+    try {
+      let active = true
+      const authority = '127.0.0.1:3080'
+      const cookie = browserCookie(connection, authority, 'grant-A')
+      const policy = {
+        async validate(credential: string | undefined) {
+          if (credential !== 'grant-A' || !active) throw new Error('revoked')
+        },
+        async authorize(credential: string | undefined, _endpoint: string, payload: unknown) {
+          await this.validate(credential)
+          if ((payload as { sessionId: string }).sessionId !== 'session-1') throw new Error('wrong session')
+        },
+        async project(credential: string | undefined, _endpoint: string, value: unknown) { await this.validate(credential); return value },
+        async watch() {},
+      }
+      const remove = connection.registerBrowserPolicy(policy)
+      const request = { headers: { host: authority, cookie } }
+      const signal = new AbortController().signal
+      expect(connection.requestRejection(request)).toBe(403)
+      await connection.authorizeBrowserRpc(request, 'session/page', { sessionId: 'session-1' }, signal)
+      await expect(connection.authorizeBrowserRpc(request, 'session/page', { sessionId: 'other' }, signal)).rejects.toThrow('wrong session')
+      await expect(connection.validateBrowserRequest({ headers: { host: authority } }, signal)).rejects.toThrow('authentication')
+      await expect(connection.validateBrowserRequest({ headers: { host: 'evil.example', cookie } }, signal)).rejects.toThrow('authentication')
+      active = false
+      await expect(connection.validateBrowserRequest(request, signal)).rejects.toThrow('revoked')
+      await expect(connection.projectBrowserValue(request, 'session/page', 'sensitive', signal)).rejects.toThrow('revoked')
+      active = true
+      await remove()
+      await expect(connection.validateBrowserRequest(request, signal)).rejects.toThrow('unavailable')
+    } finally { await dispose() }
+  })
   it('provides the carrier-neutral service without a Web server', async () => {
     const ctx = new Context()
     provideBrowserCredentials(ctx)
@@ -488,6 +612,53 @@ describe('connection node half', () => {
 })
 
 describe('connection node half over a real HTTP server', () => {
+  it('closes an existing streaming HTTP observation when authority is revoked', async () => {
+    const { routes, connection, dispose } = await mounted()
+    let active = true
+    let revoke!: (reason: Error) => void
+    let observedAbort!: () => void
+    const observerAborted = new Promise<void>((resolve) => { observedAbort = resolve })
+    connection.registerBrowserPolicy({
+      async validate() { if (!active) throw new Error('revoked') },
+      async authorize() { if (!active) throw new Error('revoked') },
+      async project(_c, _e, value) { return value },
+      async watch(_c, signal) {
+        await new Promise<void>((resolve, reject) => {
+          revoke = reject
+          signal.addEventListener('abort', () => { resolve() }, { once: true })
+        })
+      },
+    })
+    connection.fetch.register({ path: '/api/stream', methods: ['GET'], requestBody: 'buffered', fetch: async request =>
+      new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('authorized-prefix'))
+          request.signal.addEventListener('abort', () => { controller.close(); observedAbort() }, { once: true })
+        },
+      })) })
+    const { port, close } = await serve(routes)
+    try {
+      const host = `127.0.0.1:${String(port)}`
+      const cookie = browserCookie(connection, host, 'grant-A')
+      const response = await new Promise<IncomingMessage>((resolve, reject) => {
+        const request = httpRequest({ hostname: '127.0.0.1', port, path: '/api/stream', headers: { host, cookie } }, resolve)
+        request.on('error', reject)
+        request.end()
+      })
+      response.on('error', () => { /* Revocation deliberately terminates the carrier. */ })
+      let received = ''
+      let prefix!: () => void
+      const prefixRead = new Promise<void>((resolve) => { prefix = resolve })
+      response.on('data', (chunk) => { received += String(chunk); prefix() })
+      const closed = new Promise<void>((resolve) => { response.once('close', resolve) })
+      await prefixRead
+      active = false
+      revoke(new Error('assignment changed'))
+      await Promise.all([closed, observerAborted])
+      expect(received).toBe('authorized-prefix')
+      expect(await call(port, 'stream', host, cookie)).toBe(403)
+    } finally { await close(); await dispose() }
+  })
   /** Serve the registered prefix route from a real server and return its port. */
   async function serve(routes: WebRoute[]): Promise<{ port: number; close: () => Promise<void> }> {
     const server = createServer((request, response) => {

@@ -30,6 +30,7 @@ interface BrowserCookiePayload {
   readonly authority: string
   readonly issuedAt: number
   readonly expiresAt: number
+  readonly credential?: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -185,7 +186,7 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
  */
 export class BrowserAuth {
   private readonly launchToken: string
-  private readonly pendingLaunchTokens = new Map<string, number>()
+  private readonly pendingLaunchTokens = new Map<string, { expiresAt: number; credential?: string }>()
   private readonly maxAgeMilliseconds: number
 
   private constructor(
@@ -231,12 +232,20 @@ export class BrowserAuth {
     return url.href
   }
 
-  /** Mint a fresh single-use process launch URL for an internal handoff. */
-  mintAuthenticatedUrl(baseUrl: string): string {
+  /**
+   * Mint a single-use native launch URL for a trusted handoff.
+   * @param baseUrl - canonical browser origin.
+   * @param credential - opaque application credential included in the signed cookie.
+   * @returns root URL for one native cookie exchange.
+   */
+  mintAuthenticatedUrl(baseUrl: string, credential?: string): string {
     const token = encodeBase64Url(randomBytes(SECRET_BYTES))
     const now = Date.now()
     this.removeExpiredLaunchTokens(now)
-    this.pendingLaunchTokens.set(token, now + DYNAMIC_TOKEN_MAX_AGE_MILLISECONDS)
+    this.pendingLaunchTokens.set(token, {
+      expiresAt: now + DYNAMIC_TOKEN_MAX_AGE_MILLISECONDS,
+      ...(credential === undefined ? {} : { credential }),
+    })
     const url = new URL(baseUrl)
     url.pathname = '/'
     url.search = ''
@@ -269,6 +278,7 @@ export class BrowserAuth {
         : [...this.pendingLaunchTokens.keys()].find(candidate => tokenMatches(providedToken, candidate))
       if (req.method === 'GET' && url.pathname === '/' && (processTokenMatched || dynamicToken !== undefined)
         && authority !== undefined) {
+        const credential = dynamicToken === undefined ? undefined : this.pendingLaunchTokens.get(dynamicToken)?.credential
         if (dynamicToken !== undefined) this.pendingLaunchTokens.delete(dynamicToken)
         const issuedAt = now
         const expiresAt = issuedAt + this.maxAgeMilliseconds
@@ -277,6 +287,7 @@ export class BrowserAuth {
           authority,
           issuedAt,
           expiresAt,
+          ...(credential === undefined ? {} : { credential }),
         }, this.secret)
         const redirectQuery = new URLSearchParams(url.search)
         redirectQuery.delete(TOKEN_QUERY)
@@ -310,7 +321,7 @@ export class BrowserAuth {
   }
 
   private removeExpiredLaunchTokens(now: number): void {
-    for (const [token, expiresAt] of this.pendingLaunchTokens) {
+    for (const [token, { expiresAt }] of this.pendingLaunchTokens) {
       if (expiresAt <= now) this.pendingLaunchTokens.delete(token)
     }
   }
@@ -321,18 +332,31 @@ export class BrowserAuth {
    * @returns true only for an unexpired cookie signed by this activation's loaded secret.
    */
   isAuthenticated(request: ConnectionTrustRequest): boolean {
+    return this.sessionPayload(request) !== undefined
+  }
+
+  /**
+   * Read an application credential from a verified native browser cookie.
+   * @param request - browser request headers.
+   * @returns opaque credential, or undefined for an invalid or unscoped cookie.
+   */
+  credential(request: ConnectionTrustRequest): string | undefined {
+    return this.sessionPayload(request)?.credential
+  }
+
+  private sessionPayload(request: ConnectionTrustRequest): BrowserCookiePayload | undefined {
     const authority = requestAuthority(request.headers)
     const rawCookie = header(request.headers, 'cookie')
-    if (authority === undefined || rawCookie === undefined) return false
+    if (authority === undefined || rawCookie === undefined) return undefined
     const value = cookieValue(rawCookie, cookieName(authority))
-    if (value === undefined) return false
+    if (value === undefined) return undefined
     const payload = decodeCookie(value, this.secret)
-    if (payload === undefined || payload.authority !== authority) return false
+    if (payload === undefined || payload.authority !== authority) return undefined
     const now = Date.now()
     return payload.issuedAt <= now
       && payload.expiresAt > now
       && payload.expiresAt > payload.issuedAt
-      && payload.expiresAt - payload.issuedAt <= this.maxAgeMilliseconds
+      && payload.expiresAt - payload.issuedAt <= this.maxAgeMilliseconds ? payload : undefined
   }
 
   private writeUnauthorized(req: ConnectionIndexRequest, res: ConnectionIndexResponse): void {

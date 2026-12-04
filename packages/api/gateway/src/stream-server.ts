@@ -44,13 +44,24 @@ export class RemoteStreamMuxServer {
    * @param req - authenticated HTTP upgrade request.
    * @param socket - carrier socket transferred to the WebSocket server.
    * @param head - bytes already read after the HTTP upgrade headers.
+   * @param authorization - connection-specific dispatcher and revocation observer.
    */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, authorization?: {
+    open: RemoteStreamOpener
+    watch: (signal: AbortSignal) => Promise<void>
+  }): void {
     this.server.handleUpgrade(req, socket, head, (websocket) => {
       this.missedHeartbeats.set(websocket, 0)
       websocket.on('pong', () => { this.missedHeartbeats.set(websocket, 0) })
       this.startHeartbeat()
-      const connection = new RemoteStreamMuxConnection(websocket, this.open, this.failure)
+      const observation = new AbortController()
+      websocket.once('close', () => { observation.abort() })
+      if (authorization !== undefined) {
+        void authorization.watch(observation.signal).catch(() => {
+          if (!observation.signal.aborted) websocket.terminate()
+        })
+      }
+      const connection = new RemoteStreamMuxConnection(websocket, authorization?.open ?? this.open, this.failure)
       const done = connection.run()
       this.connections.add(done)
       void done.then(() => { this.connections.delete(done) })

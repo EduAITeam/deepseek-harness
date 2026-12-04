@@ -218,6 +218,28 @@ afterEach(async () => {
 })
 
 describe('Typert Remote streams', () => {
+  it('projects application-authorized frames before publishing them on a native authenticated socket', async () => {
+    const { ctx } = await setup(true)
+    ctx.connection.registerBrowserPolicy({
+      async validate() {}, async authorize() {}, async watch() {},
+      async project(_credential, _endpoint, value) { return value === 'filtered:one' ? undefined : value },
+    })
+    const response = await fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/api/feed/unary`, {
+      method: 'POST', headers: { cookie: browserCookie(ctx), 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', method: 'feed/unary', rpcId: 'native-policy-http', payload: { args: { label: 'allowed' } } }),
+    })
+    expect(await response.json()).toMatchObject({ rpcId: 'native-policy-http', result: { ok: true, value: 'allowed' } })
+    const socket = new WebSocket(`ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`, { headers: { cookie: browserCookie(ctx) } })
+    const frames: Record<string, unknown>[] = []
+    socket.on('message', (data) => { frames.push(JSON.parse(rawText(data)) as Record<string, unknown>) })
+    await once(socket, 'open')
+    sendOpen(socket, 'filtered', 'feed/sync', { label: 'filtered' })
+    await vi.waitFor(() => { expect(frames.some(frame => frame.type === 'end')).toBe(true) })
+    expect(frames.filter(frame => frame.type === 'item').map(frame => frame.value)).toEqual(['filtered:two'])
+    const closed = once(socket, 'close')
+    socket.close()
+    await closed
+  })
   it('validates the WebSocket heartbeat timer range', () => {
     expect(TypertGatewayService.Config({})).toEqual({ websocketHeartbeatIntervalMs: 2_000 })
     expect(TypertGatewayService.Config({ websocketHeartbeatIntervalMs: MAX_TIMER_DELAY_MS }))
