@@ -25,6 +25,55 @@ afterEach(async () => {
 })
 
 describe('Remote stream mux server carrier lifecycle', () => {
+  it('contains a late authority rejection after the browser has already disconnected', async () => {
+    let reject!: (reason: Error) => void
+    const watching = new Promise<void>((_, fail) => { reject = fail })
+    const entry = await startMux(async (_e, _p, signal) => waitForAbort(signal), 2_000, {
+      open: async (_e, _p, signal) => waitForAbort(signal), watch: () => watching,
+    })
+    const client = await connect(entry.url)
+    const serverSocket = acceptedSocket(entry.mux)
+    const terminate = vi.spyOn(serverSocket, 'terminate')
+    const serverClosed = once(serverSocket, 'close')
+    const clientClosed = once(client, 'close')
+    client.close()
+    await Promise.all([serverClosed, clientClosed])
+    const contained = watching.catch(() => undefined)
+    reject(new Error('late grant denial'))
+    await contained
+    expect(terminate).not.toHaveBeenCalled()
+  })
+  it('closes an already open idle browser connection on revoked authority without cancelling an admitted run', async () => {
+    let revoke!: (reason: Error) => void
+    const revoked = new Promise<void>((_, reject) => { revoke = reject })
+    let observationEnded = false
+    let observed!: () => void
+    const observing = new Promise<void>((resolve) => { observed = resolve })
+    const observe = async function* (signal: AbortSignal) {
+      observed()
+      yield* cleanlyCancelled(signal, () => { observationEnded = true })
+    }
+    let runCompleted = false
+    let finishRun!: () => void
+    const run = new Promise<void>((resolve) => { finishRun = resolve }).then(() => { runCompleted = true })
+    const entry = await startMux(async (_endpoint, _payload, signal) => cleanlyCancelled(signal, () => {
+      observationEnded = true
+    }), 2_000, {
+      open: async (_endpoint, _payload, signal) => observe(signal),
+      watch: () => revoked,
+    })
+    const client = await connect(entry.url)
+    client.send(openFrame('existing-observation'))
+    await observing
+    const closed = once(client, 'close')
+    revoke(new Error('grant revoked'))
+    await closed
+    await vi.waitFor(() => { expect(observationEnded).toBe(true) })
+    expect(runCompleted).toBe(false)
+    finishRun()
+    await run
+    expect(runCompleted).toBe(true)
+  })
   it('sends WebSocket Ping control frames without application messages', async () => {
     const entry = await startMux(async (_endpoint, _payload, signal) => waitForAbort(signal), 20)
     const client = await connect(entry.url)
@@ -234,10 +283,11 @@ const mapFailure: RemoteStreamFailureMapper = error => ({
   details: {},
 })
 
-async function startMux(open: RemoteStreamOpener, heartbeatIntervalMs = 2_000): Promise<RunningMux> {
+async function startMux(open: RemoteStreamOpener, heartbeatIntervalMs = 2_000,
+  authorization?: Parameters<RemoteStreamMuxServer['handleUpgrade']>[3]): Promise<RunningMux> {
   const mux = new RemoteStreamMuxServer(open, mapFailure, heartbeatIntervalMs)
   const http = createServer()
-  http.on('upgrade', (request, socket, head) => { mux.handleUpgrade(request, socket, head) })
+  http.on('upgrade', (request, socket, head) => { mux.handleUpgrade(request, socket, head, authorization) })
   await new Promise<void>((resolve, reject) => {
     http.once('error', reject)
     http.listen(0, '127.0.0.1', () => {

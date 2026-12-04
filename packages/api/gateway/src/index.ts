@@ -204,20 +204,32 @@ export class TypertGatewayService extends Service implements TypertGateway {
     })
     ctx.inject(['connection', 'webServer'], (webCtx) => {
       const mux = new RemoteStreamMuxServer(
-        (endpoint, payload, signal) => this.openWireStream(endpoint, payload, signal),
+        this.wireStream.open,
         this.wireStream.failure,
         resolved.websocketHeartbeatIntervalMs,
       )
       webCtx.effect(() => {
         const route: WebUpgradeRoute = {
           path: REMOTE_STREAM_MUX_PATH,
-          handler: (req, socket, head) => {
-            const rejection = webCtx.connection.requestRejection(req)
+          handler: async (req, socket, head) => {
+            const rejection = await webCtx.connection.browserRequestRejection(req, NEVER_ABORTED_SIGNAL)
             if (rejection !== undefined) {
               rejectRemoteStreamUpgrade(socket, rejection)
               return
             }
-            mux.handleUpgrade(req, socket, head)
+            mux.handleUpgrade(req, socket, head, {
+              watch: signal => webCtx.connection.watchBrowserRequest(req, signal),
+              open: async (endpoint, payload, signal) => {
+                await webCtx.connection.authorizeBrowserRpc(req, endpoint, payload, signal)
+                const source = await this.openWireStream(endpoint, payload, signal)
+                return (async function* () {
+                  for await (const value of source) {
+                    const projected = await webCtx.connection.projectBrowserValue(req, endpoint, value, signal)
+                    if (projected !== undefined) yield projected
+                  }
+                })()
+              },
+            })
           },
         }
         const unregister = webCtx.webServer.registerUpgrade(route)

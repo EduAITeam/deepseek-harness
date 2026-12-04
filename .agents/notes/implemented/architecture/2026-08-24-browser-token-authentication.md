@@ -40,6 +40,8 @@ Unit coverage pins process-token retention across Connection reloads, one secret
 
 ## Consequences
 
+The [application browser authorization decision](2026-12-04-application-browser-authorization.md) supplements complete-Host cookie authority when an embedding application installs a revocable policy. This note retains native authentication and cookie ownership.
+
 Possession of the browser cookie authorizes the complete tool-capable Host API, matching the authority the Web application exposes after Session creation. `Host` does not grant a higher method tier, and a method migration between API Proxy and Typert Remote cannot change its caller set.
 
 The persistent secret makes cookies survive restarts but gives a stolen cookie up to the configured absolute lifetime. Deleting the record and restarting the process is the global revocation mechanism; the active Connection intentionally avoids credential-provider work on each request. Omitting `Secure` preserves loopback HTTP and permits plaintext transmission if an operator makes the same cookie authority reachable over an unencrypted network. The startup URL contains a process credential and must be treated as sensitive output; runtime diagnostics do not repeat it.

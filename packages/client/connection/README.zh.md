@@ -38,6 +38,8 @@ cookie 签名密钥是 `ctx.credentials` 中由 `client-connection/browser-sessi
 
 认证之前，每个请求仍经过 `src/api-request-trust.ts`。其 `Host` 必须是 loopback，或与 `trustedHosts` 条目匹配：带端口的 `host:port` 精确匹配，不带端口的条目匹配任意端口，两侧均经 WHATWG 归一化。若附带 `Origin`，它必须等于该 Host；`sec-fetch-site: cross-site` 一律拒绝。畸形配置 authority 会让插件加载失败。这些检查防御 DNS rebinding 与跨站浏览器请求，绝不建立身份。Host/Origin 校验失败返回 403；Host 可信但未认证的请求返回 401。`dsh web --host 0.0.0.0` 仍不受支持。决策记录：[浏览器请求信任](../../../.agents/notes/implemented/architecture/2026-07-28-api-browser-trust-boundary.zh.md)与[浏览器令牌认证](../../../.agents/notes/implemented/architecture/2026-08-24-browser-token-authentication.zh.md)。
 
+应用可通过 `ctx.connection.registerBrowserPolicy` 注册一个由 effect 管理的浏览器策略。设置 `requireBrowserPolicy: true` 可从启动起拒绝浏览器 API 访问，直到策略安装完成。一次性启动 URL 可将不透明的应用凭据放入原生签名 cookie。策略在分派和结果投递前检查当前权限，按权限过滤结果，并在 HTTP 与 WebSocket 连接空闲时观察撤销。移除策略会关闭观察者，并保持受保护的传输拒绝访问。需要策略时，不支持异步授权的同步浏览器传输会被拒绝；shell 自有分派保持不变。关闭浏览器观察不会取消已独立接受的 agent 工作。参见[应用浏览器授权决策](../../../.agents/notes/implemented/architecture/2026-12-04-application-browser-authorization.zh.md)。
+
 <a id="connection-generation"></a>
 ## Connection generation
 
