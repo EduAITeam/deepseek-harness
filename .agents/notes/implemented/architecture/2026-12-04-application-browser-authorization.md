@@ -16,6 +16,8 @@ HTTP checks authority before dispatch and result delivery. Exact Fetch bodies re
 
 The [browser token authentication decision](2026-08-24-browser-token-authentication.md) remains authoritative for native authentication. This decision supplements its complete-Host authority model only when an application policy is installed. It does not archive that decision.
 
+Embedding deployments set Connection's `requireBrowserPolicy` configuration to true. The native API then denies browser authority before the application plugin registers its policy, including after process restart or failed plugin initialization. The standalone default remains false.
+
 ## Alternatives considered
 
 Changing native session identity on reassignment loses the stable execution target. Rotating the native signing key revokes unrelated users. Checking only at launch leaves existing cookies and idle connections authorized. An application policy retains native identity and authentication while enforcing current authority at delivery.

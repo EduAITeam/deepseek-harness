@@ -118,6 +118,22 @@ function browserCookie(connection: HostConnectionHandle, authority: string, cred
 }
 
 describe('connection node half', () => {
+  it('requires application authority from startup before the policy registers', async () => {
+    const { connection, dispose } = await mounted({ requireBrowserPolicy: true })
+    const authority = '127.0.0.1:3080'
+    const signal = new AbortController().signal
+    const request = { headers: { host: authority, cookie: browserCookie(connection, authority, 'grant') } }
+    try {
+      expect(await connection.browserRequestRejection({ headers: { host: authority } }, signal)).toBe(401)
+      expect(await connection.browserRequestRejection(request, signal)).toBe(403)
+      expect(connection.requestRejection(request)).toBe(403)
+      connection.registerBrowserPolicy({
+        async validate(credential) { expect(credential).toBe('grant') },
+        async authorize() {}, async project(_credential, _endpoint, value) { return value }, async watch() {},
+      })
+      expect(await connection.browserRequestRejection(request, signal)).toBeUndefined()
+    } finally { await dispose() }
+  })
   it('disposes application watches to quiescence and keeps removed policies fail closed', async () => {
     const { connection, dispose } = await mounted()
     const authority = '127.0.0.1:3080'
